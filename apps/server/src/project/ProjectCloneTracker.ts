@@ -4,7 +4,6 @@ import type {
   ProjectCloneStartInput,
   ProjectCloneStartResult,
   ProjectId,
-  SourceControlRepositoryInfo,
 } from "@t3tools/contracts";
 import {
   OrchestrationDispatchCommandError,
@@ -56,14 +55,11 @@ export class ProjectCloneTracker extends Context.Service<
       ProjectCloneStartResult,
       SourceControlRepositoryError | OrchestrationDispatchCommandError
     >;
-    /** Interrupts a running clone and deletes the partial checkout. */
+    /** Interrupts a running clone. Git handles its own cleanup. */
     readonly cancel: (projectId: ProjectId) => Effect.Effect<boolean>;
     /** Restarts a failed or cancelled clone into the same destination. */
     readonly retry: (projectId: ProjectId) => Effect.Effect<boolean, SourceControlRepositoryError>;
-    /**
-     * Stops tracking a project's clone, interrupting it if it still runs and
-     * removing an unfinished checkout. Called when the project is deleted.
-     */
+    /** Stops tracking a deleted project and interrupts any running clone. */
     readonly discard: (projectId: ProjectId) => Effect.Effect<void>;
     readonly get: (projectId: ProjectId) => Effect.Effect<ProjectCloneSnapshot | null>;
     /** Emits every tracked clone first, then the full list after each change. */
@@ -103,12 +99,7 @@ interface TrackedClone {
   readonly snapshot: ProjectCloneSnapshot;
   readonly fiber: Fiber.Fiber<unknown, unknown> | null;
   readonly hooks: ProjectCloneHooks;
-  readonly input: {
-    /** What git is given; may carry credentials and never leaves the server. */
-    readonly cloneUrl: string;
-    readonly destinationPath: string;
-    readonly repository: SourceControlRepositoryInfo | null;
-  };
+  readonly input: SourceControlRepositoryService.SourceControlPreparedClone;
 }
 
 /** @public Service construction is part of the canonical Effect module API. */
@@ -290,11 +281,7 @@ export const make = Effect.gen(function* () {
           snapshot,
           fiber: null,
           hooks,
-          input: {
-            cloneUrl: prepared.cloneUrl,
-            destinationPath: prepared.destinationPath,
-            repository: prepared.repository,
-          },
+          input: prepared,
         });
         return [true, next] as const;
       });
@@ -346,11 +333,7 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           yield* Fiber.interrupt(tracked.fiber!);
           const after = yield* get(projectId);
-          // Git finished in the window before the interrupt landed: keep it.
-          if (after?.phase === "done") return;
           if (after?.phase === "running") yield* finish(projectId, "cancelled", null);
-          // The partial checkout goes so a retry starts from an empty destination.
-          yield* repositories.discardClone(tracked.input.destinationPath).pipe(Effect.ignore);
         }),
       );
       return true;
@@ -366,9 +349,7 @@ export const make = Effect.gen(function* () {
       ) {
         return false;
       }
-      // A retry into leftover files would fail on the non-empty destination
-      // with a less useful message, so a cleanup failure is the error here.
-      yield* repositories.discardClone(tracked.input.destinationPath);
+      yield* tracked.input.checkRetryDestination;
       const startedAt = yield* nowIso;
       yield* modify(projectId, (entry) => ({
         ...entry,
@@ -393,12 +374,6 @@ export const make = Effect.gen(function* () {
       const tracked = current.get(projectId);
       if (!tracked) return;
       if (tracked.fiber) yield* Fiber.interrupt(tracked.fiber);
-      // Git may have finished while the interrupt was landing; the project
-      // is going away either way, but a complete checkout is the user's.
-      const after = yield* get(projectId);
-      if (after?.phase !== "done") {
-        yield* repositories.discardClone(tracked.input.destinationPath).pipe(Effect.ignore);
-      }
       yield* clearRetention(projectId);
       yield* remove(projectId);
     });

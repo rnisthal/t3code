@@ -29,7 +29,7 @@ function makeHarness(options?: {
 }) {
   const created: Array<{ projectId: ProjectId; workspaceRoot: string }> = [];
   const cloned: Array<ProjectId> = [];
-  const discarded: Array<string> = [];
+
   const hooks: ProjectCloneTracker.ProjectCloneHooks = {
     createProject: (input) =>
       Effect.sync(() => {
@@ -42,6 +42,7 @@ function makeHarness(options?: {
       Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
         prepareClone: (input) =>
           Effect.succeed({
+            checkRetryDestination: Effect.void,
             destinationPath: input.destinationPath,
             remoteUrl: input.remoteUrl ?? "",
             cloneUrl: input.remoteUrl ?? "",
@@ -55,11 +56,10 @@ function makeHarness(options?: {
               remoteUrl: input.remoteUrl ?? "",
               repository: null,
             })),
-        discardClone: (destination) => Effect.sync(() => void discarded.push(destination)),
       }),
     ),
   );
-  return { layer, hooks, created, cloned, discarded };
+  return { layer, hooks, created, cloned };
 }
 
 describe("ProjectCloneTracker", () => {
@@ -135,15 +135,13 @@ describe("ProjectCloneTracker", () => {
       expect(failed).toMatchObject({ phase: "failed", error: "fatal: repository not found" });
 
       expect(yield* tracker.retry(projectId)).toBe(true);
-      // The partial checkout is cleared so git sees an empty destination.
-      expect(harness.discarded).toEqual(["/workspace/t3code"]);
       yield* Effect.yieldNow;
       expect((yield* tracker.get(projectId))?.phase).toBe("done");
       expect(attempts).toBe(2);
     }).pipe(Effect.provide(harness.layer));
   });
 
-  it.effect("cancel interrupts the clone and removes the partial checkout", () => {
+  it.effect("cancel interrupts the clone and permits retry", () => {
     const harness = makeHarness({ clone: () => Effect.never });
     return Effect.gen(function* () {
       const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
@@ -152,7 +150,6 @@ describe("ProjectCloneTracker", () => {
 
       expect(yield* tracker.cancel(projectId)).toBe(true);
       expect((yield* tracker.get(projectId))?.phase).toBe("cancelled");
-      expect(harness.discarded).toEqual(["/workspace/t3code"]);
       // Nothing left to cancel; retry is what brings it back.
       expect(yield* tracker.cancel(projectId)).toBe(false);
       expect(yield* tracker.retry(projectId)).toBe(true);
@@ -173,7 +170,6 @@ describe("ProjectCloneTracker", () => {
       yield* Effect.yieldNow;
       expect((yield* tracker.get(projectId))?.phase).toBe("done");
       expect(yield* tracker.cancel(projectId)).toBe(false);
-      expect(harness.discarded).toEqual([]);
       yield* Deferred.succeed(gate, undefined);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -192,6 +188,7 @@ describe("ProjectCloneTracker", () => {
         Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
           prepareClone: (input) =>
             Effect.succeed({
+              checkRetryDestination: Effect.void,
               destinationPath: input.destinationPath,
               remoteUrl: "https://github.com/octocat/t3code.git",
               cloneUrl: "https://user:s3cret@github.com/octocat/t3code.git",
@@ -202,7 +199,6 @@ describe("ProjectCloneTracker", () => {
               cloneUrls.push(input.remoteUrl ?? "");
               return { cwd: input.destinationPath, remoteUrl: "", repository: null };
             }),
-          discardClone: () => Effect.void,
         }),
       ),
     );
@@ -223,7 +219,6 @@ describe("ProjectCloneTracker", () => {
       yield* Effect.yieldNow;
       yield* tracker.discard(projectId);
       expect(yield* tracker.get(projectId)).toBeNull();
-      expect(harness.discarded).toEqual(["/workspace/t3code"]);
     }).pipe(Effect.provide(harness.layer));
   });
 
