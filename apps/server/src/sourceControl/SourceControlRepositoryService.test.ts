@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - exercise full-width file IDs at the native stat boundary.
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -7,17 +9,25 @@ import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import { vi } from "vite-plus/test";
 
-import { GitCommandError, SourceControlProviderError } from "@t3tools/contracts";
+import { GitCommandError, ProjectId, SourceControlProviderError } from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
+import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as BitbucketApi from "./BitbucketApi.ts";
 import * as BitbucketSourceControlProvider from "./BitbucketSourceControlProvider.ts";
 import type * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "./SourceControlRepositoryService.ts";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFSP>();
+  return { ...actual, lstat: vi.fn(actual.lstat) };
+});
 
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 
@@ -439,38 +449,142 @@ it.effect("strips embedded credentials from the remote URL it reports", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("discards only a directory git wrote to", () =>
+it.effect("distinguishes adjacent directory IDs above the safe integer range on retry", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+    const destinationPath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-clone-large-id-" });
+    const info = yield* Effect.promise(() => NodeFSP.lstat(destinationPath, { bigint: true }));
+    const original = Object.assign(info, { ino: 2n ** 53n });
+    const stat = vi.mocked(NodeFSP.lstat);
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        stat.mockReset();
+      }),
+    );
+    stat.mockResolvedValueOnce(original).mockResolvedValueOnce(original);
+    const { checkRetryDestination } = yield* service.prepareClone({
+      remoteUrl: "local-source",
+      destinationPath,
+    });
+    yield* checkRetryDestination;
+    const replacement = yield* Effect.promise(() =>
+      NodeFSP.lstat(destinationPath, { bigint: true }),
+    );
+    stat.mockResolvedValueOnce(Object.assign(replacement, { ino: original.ino + 1n }));
+    assert.include((yield* Effect.flip(checkRetryDestination)).detail, "changed");
+  }).pipe(Effect.provide(layer({})), Effect.provide(NodeServices.layer)),
+);
+
+it.effect("allows retry only in the original empty workspace", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-discard-" });
-    const partial = path.join(parent, "partial");
-    yield* fs.makeDirectory(path.join(partial, ".git"), { recursive: true });
-    yield* fs.writeFileString(path.join(partial, "README.md"), "half");
-    const foreign = path.join(parent, "foreign");
-    yield* fs.makeDirectory(foreign);
-    yield* fs.writeFileString(path.join(foreign, "notes.txt"), "mine");
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-clone-retry-" });
+    const destinationPath = path.join(parent, "checkout");
+    const { checkRetryDestination } = yield* service.prepareClone({
+      remoteUrl: "local-source",
+      destinationPath,
+    });
+    yield* checkRetryDestination;
+    const notes = path.join(destinationPath, "notes.txt");
+    yield* fs.writeFileString(notes, "mine");
+    assert.include((yield* Effect.flip(checkRetryDestination)).detail, "not empty");
+    assert.strictEqual(yield* fs.readFileString(notes), "mine");
+    yield* fs.rename(destinationPath, path.join(parent, "original"));
+    assert.include(
+      (yield* Effect.flip(checkRetryDestination)).detail,
+      "changed or could not be verified",
+    );
+    assert.isFalse(yield* fs.exists(destinationPath));
+    yield* fs.writeFileString(destinationPath, "not a directory");
+    assert.include(
+      (yield* Effect.flip(checkRetryDestination)).detail,
+      "changed or could not be verified",
+    );
+    assert.strictEqual(yield* fs.readFileString(destinationPath), "not a directory");
+    yield* fs.rename(destinationPath, path.join(parent, "file"));
+    yield* fs.makeDirectory(destinationPath);
+    assert.include((yield* Effect.flip(checkRetryDestination)).detail, "changed");
+  }).pipe(Effect.provide(layer({})), Effect.provide(NodeServices.layer)),
+);
 
-    // A file where the directory should be must not be removed either.
-    const replaced = path.join(parent, "replaced");
-    yield* fs.writeFileString(replaced, "not a directory");
-
-    yield* Effect.gen(function* () {
-      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      yield* service.discardClone(partial);
-      const error = yield* Effect.flip(service.discardClone(foreign));
-      assert.include(error.detail, "not from the clone");
-      const replacedError = yield* Effect.flip(service.discardClone(replaced));
-      assert.include(replacedError.detail, "could not be inspected");
-      // A destination that never got created is nothing to discard.
-      yield* service.discardClone(path.join(parent, "missing"));
-    }).pipe(Effect.provide(layer({})));
-
-    // The partial clone is emptied but its directory (the workspace root) stays.
-    assert.deepStrictEqual(yield* fs.readDirectory(partial), []);
-    assert.deepStrictEqual(yield* fs.readDirectory(foreign), ["notes.txt"]);
-    assert.strictEqual(yield* fs.readFileString(replaced), "not a directory");
-  }).pipe(Effect.provide(NodeServices.layer)),
+it.effect.each(["retry", "discard"] as const)(
+  "protects a replacement repository on %s after a failed clone",
+  (action) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-clone-replacement-" });
+      const destinationPath = path.join(parent, "checkout");
+      const projectId = ProjectId.make("replacement");
+      let attempts = 0;
+      const repositories = layer({
+        git: {
+          execute: (input) =>
+            Effect.gen(function* () {
+              attempts++;
+              yield* fs
+                .makeDirectory(path.join(destinationPath, ".git"), { recursive: true })
+                .pipe(Effect.orDie);
+              return yield* new GitCommandError({
+                operation: input.operation,
+                command: "git",
+                cwd: input.cwd,
+                detail: "Clone interrupted",
+                exitCode: 128,
+              });
+            }),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(
+          {
+            projectId,
+            title: "checkout",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            destinationPath,
+            remoteUrl: "local-source",
+          },
+          { createProject: () => Effect.void, onCloned: () => Effect.void },
+        );
+        yield* tracker.stream.pipe(
+          Stream.filter((snapshots) => snapshots[0]?.phase === "failed"),
+          Stream.runHead,
+        );
+        yield* fs.rename(destinationPath, path.join(parent, "failed"));
+        yield* git.execute({
+          operation: "test.init",
+          cwd: parent,
+          args: ["init", destinationPath],
+        });
+        const sentinel = path.join(destinationPath, "keep.txt");
+        yield* fs.writeFileString(sentinel, "unrelated work");
+        if (action === "retry") {
+          const error = yield* Effect.flip(tracker.retry(projectId));
+          assert.include(error.detail, "destination");
+          assert.strictEqual((yield* tracker.get(projectId))?.phase, "failed");
+        } else {
+          yield* tracker.discard(projectId);
+          assert.isNull(yield* tracker.get(projectId));
+        }
+        assert.strictEqual(attempts, 1);
+        assert.strictEqual(yield* fs.readFileString(sentinel), "unrelated work");
+        assert.isTrue(yield* fs.exists(path.join(destinationPath, ".git", "HEAD")));
+      }).pipe(Effect.provide(ProjectCloneTracker.layer.pipe(Layer.provide(repositories))));
+    }).pipe(
+      Effect.provide(
+        GitVcsDriver.layer.pipe(
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-clone-replace-config-" }),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
 );
 
 it.effect("redacts query tokens and userinfo containing '@' from reported URLs", () =>
