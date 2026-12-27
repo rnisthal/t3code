@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - exercise full-width file IDs at the native stat boundary.
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -6,9 +8,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
-import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
+import { vi } from "vite-plus/test";
 
 import { GitCommandError, ProjectId, SourceControlProviderError } from "@t3tools/contracts";
 
@@ -20,6 +23,11 @@ import * as BitbucketSourceControlProvider from "./BitbucketSourceControlProvide
 import type * as SourceControlProvider from "./SourceControlProvider.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "./SourceControlRepositoryService.ts";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFSP>();
+  return { ...actual, lstat: vi.fn(actual.lstat) };
+});
 
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 
@@ -441,6 +449,33 @@ it.effect("strips embedded credentials from the remote URL it reports", () =>
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("distinguishes adjacent directory IDs above the safe integer range on retry", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+    const destinationPath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-clone-large-id-" });
+    const info = yield* Effect.promise(() => NodeFSP.lstat(destinationPath, { bigint: true }));
+    const original = Object.assign(info, { ino: 2n ** 53n });
+    const stat = vi.mocked(NodeFSP.lstat);
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        stat.mockReset();
+      }),
+    );
+    stat.mockResolvedValueOnce(original).mockResolvedValueOnce(original);
+    const { checkRetryDestination } = yield* service.prepareClone({
+      remoteUrl: "local-source",
+      destinationPath,
+    });
+    yield* checkRetryDestination;
+    const replacement = yield* Effect.promise(() =>
+      NodeFSP.lstat(destinationPath, { bigint: true }),
+    );
+    stat.mockResolvedValueOnce(Object.assign(replacement, { ino: original.ino + 1n }));
+    assert.include((yield* Effect.flip(checkRetryDestination)).detail, "changed");
+  }).pipe(Effect.provide(layer({})), Effect.provide(NodeServices.layer)),
+);
+
 it.effect("allows retry only in the original empty workspace", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -458,10 +493,16 @@ it.effect("allows retry only in the original empty workspace", () =>
     assert.include((yield* Effect.flip(checkRetryDestination)).detail, "not empty");
     assert.strictEqual(yield* fs.readFileString(notes), "mine");
     yield* fs.rename(destinationPath, path.join(parent, "original"));
-    yield* Effect.flip(checkRetryDestination);
+    assert.include(
+      (yield* Effect.flip(checkRetryDestination)).detail,
+      "changed or could not be verified",
+    );
     assert.isFalse(yield* fs.exists(destinationPath));
     yield* fs.writeFileString(destinationPath, "not a directory");
-    yield* Effect.flip(checkRetryDestination);
+    assert.include(
+      (yield* Effect.flip(checkRetryDestination)).detail,
+      "changed or could not be verified",
+    );
     assert.strictEqual(yield* fs.readFileString(destinationPath), "not a directory");
     yield* fs.rename(destinationPath, path.join(parent, "file"));
     yield* fs.makeDirectory(destinationPath);

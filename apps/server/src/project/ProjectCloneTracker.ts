@@ -55,7 +55,7 @@ export class ProjectCloneTracker extends Context.Service<
       ProjectCloneStartResult,
       SourceControlRepositoryError | OrchestrationDispatchCommandError
     >;
-    /** Interrupts a running clone. Git handles its own cleanup. */
+    /** Interrupts a running clone without deleting files Git leaves behind. */
     readonly cancel: (projectId: ProjectId) => Effect.Effect<boolean>;
     /** Restarts a failed or cancelled clone into the same destination. */
     readonly retry: (projectId: ProjectId) => Effect.Effect<boolean, SourceControlRepositoryError>;

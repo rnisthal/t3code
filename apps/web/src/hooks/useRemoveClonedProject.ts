@@ -11,10 +11,8 @@ import { useAtomCommand } from "../state/use-atom-command";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 
 /**
- * Removes a project whose clone never landed. The server clears the empty
- * folder along with the clone, so there is nothing to confirm: no threads
- * exist yet and the draft is the only thing lost, which the user is looking
- * at when they click.
+ * Removing a failed clone preserves the workspace. There are no threads
+ * yet, so only the visible draft is lost.
  */
 export function useRemoveClonedProject() {
   const router = useRouter();

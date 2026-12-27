@@ -1,8 +1,9 @@
+// @effect-diagnostics nodeBuiltinImport:off - Effect FileSystem drops inodes above Number.MAX_SAFE_INTEGER.
+import * as NodeFSP from "node:fs/promises";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -353,34 +354,42 @@ export const make = Effect.gen(function* () {
       const prepared = yield* prepareClone(input);
       const destination = prepared.destinationPath;
       yield* fileSystem.makeDirectory(destination, { recursive: true });
-      const original = yield* fileSystem.stat(destination);
-      // Only git can clean up files it created. A saved path (even one with
-      // .git inside) is never permission to remove the contents of a workspace.
+      const unverifiable = (cause?: unknown) =>
+        new SourceControlRepositoryError({
+          operation: "cloneRepository",
+          provider: "unknown",
+          detail: "The clone destination changed or could not be verified.",
+          cause,
+        });
+      const inspect = Effect.tryPromise({
+        try: () => NodeFSP.lstat(destination, { bigint: true }),
+        catch: unverifiable,
+      });
+      const original = yield* inspect;
+      // A saved path (even one with .git inside) is never permission to
+      // remove the contents of a workspace after a clone stops.
       const checkRetryDestination = Effect.gen(function* () {
-        const current = yield* fileSystem.stat(destination);
+        const current = yield* inspect;
         if (
-          current.type !== "Directory" ||
+          !current.isDirectory() ||
           current.dev !== original.dev ||
-          Option.isNone(original.ino) ||
-          original.ino.value === 0 ||
-          !Option.contains(current.ino, original.ino.value) ||
-          Option.getOrNull(current.birthtime)?.getTime() !==
-            Option.getOrNull(original.birthtime)?.getTime()
+          original.ino === 0n ||
+          current.ino !== original.ino ||
+          current.birthtimeNs !== original.birthtimeNs
         ) {
-          return yield* new SourceControlRepositoryError({
-            operation: "cloneRepository",
-            provider: "unknown",
-            detail: "The clone destination changed or could not be verified.",
-          });
+          return yield* unverifiable();
         }
-        if ((yield* fileSystem.readDirectory(destination)).length > 0) {
+        const entries = yield* fileSystem
+          .readDirectory(destination)
+          .pipe(Effect.mapError(unverifiable));
+        if (entries.length > 0) {
           return yield* new SourceControlRepositoryError({
             operation: "cloneRepository",
             provider: "unknown",
             detail: "The clone destination is not empty. Move any remaining files before retrying.",
           });
         }
-      }).pipe(mapRepositoryError("cloneRepository", "unknown"));
+      });
       return { ...prepared, checkRetryDestination };
     },
   );
